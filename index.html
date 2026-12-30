@@ -2503,43 +2503,244 @@
     // =========================================================================
     // 10. VIEW: ACTIVITY DASHBOARD (SALES & RECRUIT + RANGE WAKTU)
     // =========================================================================
-    const renderMiniStat = (label, val, icon, cls) => `<div class="glass-panel rounded-2xl p-4 flex items-center justify-between"><div><p class="text-[11px] font-medium text-slate-400">${escapeHtml(label)}</p><p class="text-xl font-extrabold text-slate-900 mt-0.5">${formatNumber(val)}</p></div><div class="w-9 h-9 rounded-xl ${cls} flex items-center justify-center"><i class="fa-solid ${icon} text-sm"></i></div></div>`;
-
+    /**
+     * Render terpadu menu "Target & Actual Sales" dan "Target & Actual Recruit"
+     * bergaya 6 kartu Pipeline vs Actual, 3D Funnel + tabel rasio (A / P),
+     * serta tabel Daftar Aktivitas 2-grup kolom (Pipeline vs Actual) dengan baris Total.
+     */
     function renderActivityDashboard(c, type) {
       const isSales = type === 'sales';
       const ids = new Set(DataService.getFilteredAgents().map(a => a.id));
-      const list = (isSales ? DB.sales_activities : DB.recruit_activities).filter(it => ids.has(it.agent_id) && it.record_type !== 'PIPELINE' && isActivityInActivePeriod(it));
-      const tot = list.reduce((a, it) => ({ p: a.p + Number(it.prospek || 0), ap: a.ap + Number(it.appointment || 0), pr: a.pr + Number(it.presentasi || 0), fu: a.fu + Number(it.follow_up || 0), r: a.r + Number((isSales ? it.closing : it.new_recruit) || 0), rj: a.rj + Number(it.reject || 0) }), { p: 0, ap: 0, pr: 0, fu: 0, r: 0, rj: 0 });
-      const rLabel = isSales ? 'Closing' : 'New Recruit';
-      const conv = tot.p > 0 ? (tot.r / tot.p) * 100 : 0;
+      const sourceList = isSales ? DB.sales_activities : DB.recruit_activities;
+      const allActs = sourceList.filter(it => ids.has(it.agent_id) && isActivityInActivePeriod(it));
+      const resultKey = isSales ? 'closing' : 'new_recruit';
+
+      const stages = [
+        { key: 'prospek', label: 'Prospect', short: 'Prs', icon: 'fa-users', iconCls: 'text-emerald-700 bg-emerald-50', badgeBg: 'bg-[#06704e]', textCol: 'text-[#06704e]', barBg: 'bg-[#06704e]', topHex: '#0b7b57', botHex: '#055e41', topPct: 14.96 },
+        { key: 'appointment', label: 'Appointment', short: 'Apt', icon: 'fa-calendar-check', iconCls: 'text-sky-600 bg-sky-50', badgeBg: 'bg-[#0077d6]', textCol: 'text-[#0077d6]', barBg: 'bg-[#0077d6]', topHex: '#0a85e6', botHex: '#0062b3', topPct: 29.38 },
+        { key: 'presentasi', label: 'Presentation', short: 'Pre', icon: 'fa-chalkboard-user', iconCls: 'text-indigo-600 bg-indigo-50', badgeBg: 'bg-[#4f39d6]', textCol: 'text-[#4f39d6]', barBg: 'bg-[#4f39d6]', topHex: '#5c46e8', botHex: '#3f2ab8', topPct: 44.34 },
+        { key: 'follow_up', label: 'Follow Up', short: 'FU', icon: 'fa-phone-volume', iconCls: 'text-amber-600 bg-amber-50', badgeBg: 'bg-[#f58a00]', textCol: 'text-[#f58a00]', barBg: 'bg-[#f58a00]', topHex: '#ff9b19', botHex: '#d97600', topPct: 59.31 },
+        isSales
+          ? { key: 'closing', label: 'Closing', short: 'Cls', icon: 'fa-handshake', iconCls: 'text-teal-700 bg-teal-50', badgeBg: 'bg-[#008060]', textCol: 'text-[#008060]', barBg: 'bg-[#008060]', topHex: '#069470', botHex: '#00694f', topPct: 74.27 }
+          : { key: 'new_recruit', label: 'New Recruit', short: 'NR', icon: 'fa-user-check', iconCls: 'text-teal-700 bg-teal-50', badgeBg: 'bg-[#009473]', textCol: 'text-[#009473]', barBg: 'bg-[#009473]', topHex: '#0aa380', botHex: '#007a5f', topPct: 74.27 },
+        { key: 'reject', label: 'Reject', short: 'Rej', icon: 'fa-circle-xmark', iconCls: 'text-rose-600 bg-rose-50', badgeBg: 'bg-[#dc1c3e]', textCol: 'text-[#dc1c3e]', barBg: 'bg-[#dc1c3e]', topHex: '#ef2a4d', botHex: '#bd1332', topPct: 89.23 }
+      ];
+
+      const zeroBucket = () => ({ prospek: 0, appointment: 0, presentasi: 0, follow_up: 0, [resultKey]: 0, reject: 0 });
+      const totPipe = zeroBucket();
+      const totAct = zeroBucket();
+
+      // Gabungkan catatan Pipeline & Actual berdasarkan Tanggal + Agen agar sejajar per baris
+      const rowMap = new Map();
+      allActs.forEach(it => {
+        const isPipe = it.record_type === 'PIPELINE';
+        const dStr = String(it.end_date || it.start_date || '').slice(0, 10) || '-';
+        const key = `${dStr}|${it.agent_id}`;
+        if (!rowMap.has(key)) {
+          const ag = DB.agents.find(a => a.id === it.agent_id);
+          rowMap.set(key, {
+            date: dStr,
+            agent_id: it.agent_id,
+            agent_name: ag?.nama_agen || it.agent_id,
+            notes: [],
+            p: zeroBucket(),
+            a: zeroBucket()
+          });
+        }
+        const entry = rowMap.get(key);
+        const note = String(it.keterangan || '').trim();
+        if (note && !entry.notes.includes(note)) entry.notes.push(note);
+        stages.forEach(st => {
+          const v = Number(it[st.key] || 0);
+          if (isPipe) {
+            entry.p[st.key] += v;
+            totPipe[st.key] += v;
+          } else {
+            entry.a[st.key] += v;
+            totAct[st.key] += v;
+          }
+        });
+      });
+
+      const groupedRows = [...rowMap.values()].sort((x, y) => String(y.date).localeCompare(String(x.date)) || x.agent_name.localeCompare(y.agent_name));
+      const grandPipe = stages.reduce((s, st) => s + totPipe[st.key], 0);
+      const grandAct = stages.reduce((s, st) => s + totAct[st.key], 0);
+      const grandPct = DataService.calcAchievement(grandAct, grandPipe);
+      const resultPct = DataService.calcAchievement(totAct[resultKey], totPipe[resultKey]);
+
+      const funnelTitle = isSales ? 'Funnel Sales' : 'Funnel Recruitment';
+      const pipelineColTitle = isSales ? 'Sales Pipeline (Volume)' : 'Recruit Pipeline (Volume)';
+      const inputTargetView = isSales ? 'input-sales' : 'input-recruit';
+      const emptyLabel = isSales ? 'Belum ada data aktivitas sales pada periode ini.' : 'Belum ada data aktivitas rekrutmen pada periode ini.';
+      const gradPrefix = isSales ? 'sales-fn-g' : 'recruit-fn-g';
+
+      // Koordinat 6 lapis trapesium corong 3D (viewBox 0 0 260 274)
+      const funnelShapes = [
+        { x1: 12, x2: 248, x3: 235, x4: 25, y1: 20, y2: 59 },
+        { x1: 26, x2: 234, x3: 222, x4: 38, y1: 61, y2: 100 },
+        { x1: 39, x2: 221, x3: 210, x4: 50, y1: 102, y2: 141 },
+        { x1: 51, x2: 209, x3: 199, x4: 61, y1: 143, y2: 182 },
+        { x1: 62, x2: 198, x3: 189, x4: 71, y1: 184, y2: 223 },
+        { x1: 72, x2: 188, x3: 178, x4: 82, y1: 225, y2: 264 }
+      ];
+
+      const funnelSvgHtml = `<div class="relative w-full max-w-[235px] mx-auto select-none" style="aspect-ratio:260/274">
+        <svg viewBox="0 0 260 274" class="w-full h-full block drop-shadow-sm" aria-label="Diagram ${escapeHtml(funnelTitle)}">
+          <defs>
+            ${stages.map((st, idx) => `<linearGradient id="${gradPrefix}-${idx}" x1="0%" y1="0%" x2="100%" y2="0%">
+              <stop offset="0%" stop-color="${st.botHex}"></stop>
+              <stop offset="48%" stop-color="${st.topHex}"></stop>
+              <stop offset="100%" stop-color="${st.botHex}"></stop>
+            </linearGradient>`).join('')}
+          </defs>
+          ${funnelShapes.map((s, idx) => `<polygon points="${s.x1},${s.y1} ${s.x2},${s.y1} ${s.x3},${s.y2} ${s.x4},${s.y2}" fill="url(#${gradPrefix}-${idx})"></polygon>`).join('')}
+          <!-- Penutup elips 3D bagian atas corong -->
+          <ellipse cx="130" cy="20" rx="118" ry="11" fill="#168c67" stroke="#e2f7ee" stroke-width="1.5"></ellipse>
+          <ellipse cx="130" cy="20" rx="108" ry="7.5" fill="#0d6e53" opacity="0.55"></ellipse>
+          <!-- Lengkungan halus dasar corong -->
+          <ellipse cx="130" cy="264" rx="48" ry="5" fill="#bd1332"></ellipse>
+        </svg>
+        <div class="pointer-events-none absolute inset-0">
+          ${stages.map(st => `<div style="top:${st.topPct}%" class="absolute left-0 right-0 -translate-y-1/2 flex items-center justify-center gap-1.5 text-white font-bold text-[11px] drop-shadow-sm px-2">
+            <i class="fa-solid ${st.icon} text-[11px] opacity-95"></i>
+            <span class="truncate">${escapeHtml(st.label)}</span>
+          </div>`).join('')}
+        </div>
+      </div>`;
 
       c.innerHTML = `<div class="space-y-5">
-        <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3.5">
-          ${renderMiniStat('Prospek', tot.p, 'fa-users', 'text-emerald-700 bg-emerald-50')}
-          ${renderMiniStat('Appointment', tot.ap, 'fa-calendar-check', 'text-sky-700 bg-sky-50')}
-          ${renderMiniStat('Presentasi', tot.pr, 'fa-chalkboard-user', 'text-indigo-700 bg-indigo-50')}
-          ${renderMiniStat('Follow Up', tot.fu, 'fa-phone-volume', 'text-amber-700 bg-amber-50')}
-          ${renderMiniStat(rLabel, tot.r, isSales ? 'fa-handshake' : 'fa-user-check', 'text-teal-700 bg-teal-50')}
-          ${renderMiniStat('Reject', tot.rj, 'fa-circle-xmark', 'text-rose-700 bg-rose-50')}
+        <!-- 6 Kartu Tahap: Pipeline vs Actual + Rasio -->
+        <div class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3.5">
+          ${stages.map(st => {
+            const pVal = totPipe[st.key];
+            const aVal = totAct[st.key];
+            const pct = DataService.calcAchievement(aVal, pVal);
+            return `<div class="bg-white/95 border border-slate-200/80 shadow-sm rounded-2xl p-3.5 flex flex-col justify-between space-y-2.5">
+              <div class="flex items-center gap-2">
+                <span class="w-7 h-7 rounded-lg ${st.iconCls} flex items-center justify-center shrink-0"><i class="fa-solid ${st.icon} text-xs"></i></span>
+                <span class="text-xs font-extrabold text-slate-900 truncate">${escapeHtml(st.label)}</span>
+              </div>
+              <div class="grid grid-cols-2 gap-2">
+                <div class="rounded-xl bg-slate-100/90 border border-slate-200/60 px-2 py-2 text-center">
+                  <p class="text-[10px] font-semibold text-slate-500">Pipeline</p>
+                  <p class="text-lg font-extrabold text-slate-900 tabular-nums leading-tight mt-0.5">${formatNumber(pVal)}</p>
+                </div>
+                <div class="rounded-xl ${st.badgeBg} text-white px-2 py-2 text-center shadow-sm">
+                  <p class="text-[10px] font-medium text-white/90">Actual</p>
+                  <p class="text-lg font-extrabold tabular-nums leading-tight mt-0.5">${formatNumber(aVal)}</p>
+                </div>
+              </div>
+              <div class="space-y-1.5">
+                <p class="text-[11px] font-semibold text-slate-600 tabular-nums">Rasio : <strong class="text-slate-900">${formatNumber(aVal)} / ${formatNumber(pVal)} (${formatPct(pct)})</strong></p>
+                <div class="w-full h-1.5 rounded-full bg-slate-200/90 overflow-hidden">
+                  <div class="h-full ${st.barBg} rounded-full transition-all duration-500" style="width:${Math.min(100, Math.max(0, pct))}%"></div>
+                </div>
+              </div>
+            </div>`;
+          }).join('')}
         </div>
-        <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          <div class="lg:col-span-5 glass-panel rounded-3xl p-5">
-            <div class="flex items-center justify-between mb-3">
-              <div><h4 class="text-sm font-bold text-slate-800">Funnel ${isSales ? 'Sales' : 'Recruitment'}</h4><p class="text-[11px] text-slate-400">Periode: <strong>${escapeHtml(getActivePeriodLabel())}</strong> • Konversi: <strong class="text-emerald-700">${formatPct(conv)}</strong></p></div>
-              <button type="button" onclick="navigate('${isSales ? 'input-sales' : 'input-recruit'}')" class="px-3 py-1.5 rounded-xl bg-[#0d6e53] text-white text-xs font-semibold">+ Input</button>
+
+        <!-- Baris Bawah: Funnel 3D (Kiri) & Daftar Aktivitas Pipeline vs Actual (Kanan) -->
+        <div class="grid grid-cols-1 xl:grid-cols-12 gap-5 items-stretch">
+          <div class="xl:col-span-5 glass-panel rounded-3xl p-5 flex flex-col justify-between space-y-4">
+            <div class="flex flex-wrap items-start justify-between gap-2.5">
+              <div>
+                <h4 class="text-base font-extrabold text-slate-900 tracking-tight">${escapeHtml(funnelTitle)}</h4>
+                <p class="text-xs text-slate-500">Periode: <strong class="text-slate-700">${escapeHtml(getActivePeriodLabel())}</strong>${!isSales ? ` &bull; Konversi (New Recruit): <strong class="text-[#06704e]">${formatPct(resultPct)}</strong>` : ''}</p>
+              </div>
+              <div class="flex flex-wrap items-center gap-2.5">
+                <div class="flex items-center gap-2 text-[10px] font-semibold text-slate-600">
+                  <span class="inline-flex items-center gap-1"><span class="w-3 h-3 rounded bg-slate-200 border border-slate-300 inline-block"></span>${escapeHtml(pipelineColTitle)}</span>
+                  <span class="inline-flex items-center gap-1"><span class="w-3 h-3 rounded bg-[#06704e] inline-block"></span>Actual</span>
+                </div>
+                <button type="button" onclick="navigate('${inputTargetView}')" class="px-3.5 py-1.5 rounded-full bg-[#0d6e53] hover:bg-[#095843] text-white text-xs font-bold shadow-sm transition">+ Input</button>
+              </div>
             </div>
-            <div class="h-64"><canvas id="chart-activity-funnel"></canvas></div>
+
+            <div class="grid grid-cols-1 md:grid-cols-12 gap-4 items-center flex-1">
+              <div class="md:col-span-5 py-1">${funnelSvgHtml}</div>
+              <div class="md:col-span-7 overflow-x-auto">
+                <table class="w-full text-xs text-left border-collapse">
+                  <thead>
+                    <tr class="bg-slate-100/90 text-slate-600 text-[11px] font-bold">
+                      <th class="px-2.5 py-2 rounded-l-xl">Tahap</th>
+                      <th class="px-2 py-2 text-center leading-tight">Pipeline<span class="block text-[9px] font-medium text-slate-400">(Volume)</span></th>
+                      <th class="px-2 py-2 text-center">Actual</th>
+                      <th class="px-2.5 py-2 text-right rounded-r-xl leading-tight">Rasio<span class="block text-[9px] font-medium text-slate-400">(A / P)</span></th>
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-slate-100">
+                    ${stages.map(st => {
+                      const pVal = totPipe[st.key];
+                      const aVal = totAct[st.key];
+                      const pct = DataService.calcAchievement(aVal, pVal);
+                      return `<tr class="hover:bg-slate-50/70 transition">
+                        <td class="px-2.5 py-2 font-semibold text-slate-800">${escapeHtml(st.label)}</td>
+                        <td class="px-2 py-2 text-center font-bold text-slate-800 tabular-nums">${formatNumber(pVal)}</td>
+                        <td class="px-2 py-2 text-center font-bold text-slate-900 tabular-nums">${formatNumber(aVal)}</td>
+                        <td class="px-2.5 py-2 text-right font-extrabold ${st.textCol} tabular-nums">${formatPct(pct)}</td>
+                      </tr>`;
+                    }).join('')}
+                  </tbody>
+                  <tfoot>
+                    <tr class="bg-emerald-50/90 font-extrabold text-slate-900">
+                      <td class="px-2.5 py-2.5 rounded-l-xl">Total</td>
+                      <td class="px-2 py-2.5 text-center tabular-nums">${formatNumber(grandPipe)}</td>
+                      <td class="px-2 py-2.5 text-center tabular-nums">${formatNumber(grandAct)}</td>
+                      <td class="px-2.5 py-2.5 text-right text-[#06704e] rounded-r-xl tabular-nums">${formatPct(grandPct)}</td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            </div>
           </div>
-          <div class="lg:col-span-7 glass-panel rounded-3xl p-5">
-            <h4 class="text-sm font-bold text-slate-800 mb-3">Daftar Aktivitas (${list.length} Catatan)</h4>
-            <div class="overflow-x-auto"><table class="w-full text-xs text-left whitespace-nowrap"><thead class="bg-slate-50 text-slate-500 border-y border-slate-100"><tr><th class="px-3 py-2.5">Tanggal</th><th class="px-3 py-2.5">Agen</th><th class="px-3 py-2.5">Keterangan</th><th class="px-2 py-2.5 text-center">Prs</th><th class="px-2 py-2.5 text-center">Apt</th><th class="px-2 py-2.5 text-center">Pre</th><th class="px-2 py-2.5 text-center">FU</th><th class="px-2 py-2.5 text-center text-emerald-700">${isSales ? 'Cls' : 'NR'}</th><th class="px-2 py-2.5 text-center text-rose-600">Rej</th></tr></thead><tbody class="divide-y divide-slate-100">${list.length === 0 ? '<tr><td colspan="9" class="py-6 text-center text-slate-400">Belum ada data aktivitas pada periode ini.</td></tr>' : list.map(it => { const ag = DB.agents.find(a => a.id === it.agent_id); return `<tr><td class="px-3 py-2.5 text-slate-500">${escapeHtml(it.end_date)}</td><td class="px-3 py-2.5 font-semibold text-slate-800">${escapeHtml(ag?.nama_agen || it.agent_id)}</td><td class="px-3 py-2.5">${escapeHtml(it.keterangan || '-')}</td><td class="px-2 py-2.5 text-center">${it.prospek}</td><td class="px-2 py-2.5 text-center">${it.appointment}</td><td class="px-2 py-2.5 text-center">${it.presentasi}</td><td class="px-2 py-2.5 text-center">${it.follow_up}</td><td class="px-2 py-2.5 text-center font-bold text-emerald-700">${isSales ? it.closing : it.new_recruit}</td><td class="px-2 py-2.5 text-center font-semibold text-rose-600">${it.reject}</td></tr>`; }).join('')}</tbody></table></div>
+
+          <div class="xl:col-span-7 glass-panel rounded-3xl p-5 flex flex-col justify-between space-y-4">
+            <div class="flex items-center justify-between gap-2">
+              <h4 class="text-base font-extrabold text-slate-900 tracking-tight">Daftar Aktivitas (${groupedRows.length} Catatan)</h4>
+              <span class="text-[11px] font-semibold text-slate-400">Periode: ${escapeHtml(getActivePeriodShortLabel())}</span>
+            </div>
+
+            <div class="overflow-x-auto scroll-area flex-1 flex flex-col justify-between">
+              <table class="w-full text-xs text-left whitespace-nowrap border-collapse">
+                <thead>
+                  <tr class="text-[11px] font-bold">
+                    <th rowspan="2" class="px-3 py-2.5 bg-slate-100/80 text-slate-700 rounded-tl-xl align-middle">Tanggal</th>
+                    <th rowspan="2" class="px-3 py-2.5 bg-slate-100/80 text-slate-700 align-middle">Agen</th>
+                    <th rowspan="2" class="px-3 py-2.5 bg-slate-100/80 text-slate-700 align-middle">Keterangan</th>
+                    <th colspan="6" class="px-2 py-2 bg-emerald-100/85 text-emerald-950 text-center border-l border-white rounded-t-xl">${escapeHtml(pipelineColTitle)}</th>
+                    <th colspan="6" class="px-2 py-2 bg-emerald-200/75 text-emerald-950 text-center border-l border-white rounded-tr-xl">Actual</th>
+                  </tr>
+                  <tr class="text-[11px] font-bold border-b border-slate-200">
+                    ${stages.map((st, idx) => `<th class="px-2 py-2 text-center bg-emerald-50/70 text-slate-700 ${idx === 0 ? 'border-l border-white' : ''}">${st.short}</th>`).join('')}
+                    ${stages.map((st, idx) => `<th class="px-2 py-2 text-center bg-emerald-50 text-[11px] font-extrabold ${st.textCol} ${idx === 0 ? 'border-l border-white' : ''}">${st.short}</th>`).join('')}
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                  ${groupedRows.length === 0
+                    ? `<tr><td colspan="15" class="py-12 text-center text-slate-400">${escapeHtml(emptyLabel)}</td></tr>`
+                    : groupedRows.map(r => `<tr class="hover:bg-emerald-50/30 transition">
+                        <td class="px-3 py-2.5 text-slate-600 tabular-nums">${escapeHtml(r.date)}</td>
+                        <td class="px-3 py-2.5 font-extrabold text-slate-900 uppercase">${escapeHtml(r.agent_name)}</td>
+                        <td class="px-3 py-2.5 text-slate-500 max-w-[160px] truncate" title="${escapeHtml(r.notes.join(', ') || '-')}">${escapeHtml(r.notes.join(', ') || '-')}</td>
+                        ${stages.map((st, idx) => `<td class="px-2 py-2.5 text-center font-semibold text-slate-800 tabular-nums ${idx === 0 ? 'border-l border-slate-100' : ''}">${formatNumber(r.p[st.key])}</td>`).join('')}
+                        ${stages.map((st, idx) => `<td class="px-2 py-2.5 text-center font-extrabold ${st.textCol} tabular-nums ${idx === 0 ? 'border-l border-slate-100' : ''}">${formatNumber(r.a[st.key])}</td>`).join('')}
+                      </tr>`).join('')}
+                </tbody>
+                <tfoot>
+                  <tr class="bg-emerald-50/90 font-extrabold text-slate-900 border-t border-emerald-200/80">
+                    <td class="px-3 py-2.5 rounded-bl-xl">Total</td>
+                    <td class="px-3 py-2.5 text-slate-400">-</td>
+                    <td class="px-3 py-2.5 text-slate-400">-</td>
+                    ${stages.map((st, idx) => `<td class="px-2 py-2.5 text-center tabular-nums ${idx === 0 ? 'border-l border-emerald-100' : ''}">${formatNumber(totPipe[st.key])}</td>`).join('')}
+                    ${stages.map((st, idx) => `<td class="px-2 py-2.5 text-center ${st.textCol} tabular-nums ${idx === 0 ? 'border-l border-emerald-100' : ''} ${idx === stages.length - 1 ? 'rounded-br-xl' : ''}">${formatNumber(totAct[st.key])}</td>`).join('')}
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
           </div>
         </div>
       </div>`;
-      if (typeof Chart !== 'undefined') {
-        const ctx = document.getElementById('chart-activity-funnel');
-        if (ctx) AppState.charts.funnel = new Chart(ctx, { type: 'bar', data: { labels: ['Prospek', 'Appointment', 'Presentasi', 'Follow Up', rLabel, 'Reject'], datasets: [{ data: [tot.p, tot.ap, tot.pr, tot.fu, tot.r, tot.rj], backgroundColor: ['#0d6e53', '#0ea5e9', '#6366f1', '#f59e0b', '#14b8a6', '#f43f5e'], borderRadius: 8 }] }, options: { indexAxis: 'y', responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { x: { grid: { color: '#f1f5f9' } }, y: { grid: { display: false } } } } });
-      }
     }
 
     // =========================================================================
@@ -2770,9 +2971,11 @@
                 </div>
               </div>
             </div>
-            <div class="flex items-center gap-2.5">
-              <button type="button" onclick="resetGoalForm()" class="px-4 py-2.5 rounded-xl bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 text-xs font-bold shadow-sm transition flex items-center justify-center gap-1.5"><i class="fa-solid fa-rotate-right"></i> Reset</button>
-              <button type="submit" class="flex-1 py-2.5 px-4 rounded-xl bg-[#0d6e53] hover:bg-[#095843] text-white text-xs font-bold shadow-md shadow-emerald-900/15 transition flex items-center justify-center gap-1.5 disabled:opacity-60"><i class="fa-solid fa-floppy-disk"></i> Simpan Goal Setting</button>
+            <!-- Baris tombol aksi Goal Setting: Reset, Cetak Goal Setting, Simpan Goal Setting -->
+            <div class="flex flex-wrap items-center gap-2">
+              <button type="button" onclick="resetGoalForm()" class="flex-1 py-2.5 px-3.5 rounded-xl bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 text-xs font-bold shadow-sm transition flex items-center justify-center gap-1.5 whitespace-nowrap"><i class="fa-solid fa-rotate-right"></i> Reset</button>
+              <button type="button" onclick="printGoalSetting()" class="flex-1 py-2.5 px-3.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold shadow-sm transition flex items-center justify-center gap-1.5 whitespace-nowrap"><i class="fa-solid fa-print"></i> Cetak Goal Setting</button>
+              <button type="submit" class="flex-1 min-w-[160px] py-2.5 px-4 rounded-xl bg-[#0d6e53] hover:bg-[#095843] text-white text-xs font-bold shadow-md shadow-emerald-900/15 transition flex items-center justify-center gap-1.5 disabled:opacity-60 whitespace-nowrap"><i class="fa-solid fa-floppy-disk"></i> Simpan Goal Setting</button>
             </div>
           </div>
         </div>
@@ -2832,6 +3035,212 @@
     }
 
     function resetGoalForm() { renderCurrentView(); showToast('Form Goal Setting dikembalikan ke data tersimpan.', 'info'); }
+
+    /**
+     * Membangun lembar cetak resmi A4 Portrait untuk Goal Setting agen.
+     * Menggunakan kop perusahaan, profil agen, ringkasan program, tabel prorata, dan tanda tangan.
+     */
+    function buildGoalSettingPrintHtml(data) {
+      const prof = DataService.getCompanyProfile();
+      const logoUrl = safeImgSrc(prof.logo_data);
+      const tgl = new Date().toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' });
+      const incMo = data.incYr / 12;
+      const prodMo = data.prodYr / data.prodPm;
+      const recMo = Math.round(data.recYr / data.recPm);
+      const tripMo = data.tripAp / data.tripPm;
+      const promoMo = data.promoAp / data.promoPm;
+      const mdrtMo = data.mdrtAp / data.mdrtPm;
+
+      const rightBadge = `<div class="flex items-center gap-3">
+        <div class="w-10 h-10 rounded-xl bg-emerald-100 text-[#0d6e53] flex items-center justify-center shrink-0"><i class="fa-regular fa-calendar-days text-lg"></i></div>
+        <div>
+          <p class="text-[11px] font-semibold text-slate-500">Tahun Target</p>
+          <p class="text-sm font-extrabold text-slate-900">${escapeHtml(String(data.year))}</p>
+          <p class="text-[10px] italic text-slate-500">${escapeHtml(data.scopeLabel)}</p>
+        </div>
+      </div>`;
+
+      return `<div class="print-portrait-sheet bg-white p-5 sm:p-6 space-y-4 text-slate-800">
+        <!-- Kop Perusahaan & Judul -->
+        <div class="relative overflow-hidden pb-4 border-b-[3px] border-[#0b5e47]">
+          <div class="pointer-events-none absolute -top-12 -right-12 w-48 h-24 rounded-full bg-gradient-to-br from-emerald-400/35 to-emerald-700/25 -rotate-12"></div>
+          <div class="relative z-10 flex items-center justify-between gap-3 pb-3 border-b border-slate-200/80">
+            <div class="flex items-center gap-3">
+              ${logoUrl
+                ? `<img src="${escapeHtml(logoUrl)}" alt="Logo" class="w-12 h-12 object-contain shrink-0">`
+                : `<div class="w-11 h-11 rounded-2xl bg-[#0d6e53] text-white flex items-center justify-center shrink-0"><i class="fa-solid fa-seedling text-lg"></i></div>`}
+              <div>
+                <h3 class="text-base font-extrabold text-emerald-950 leading-tight">${escapeHtml(prof.company_name)}</h3>
+                <p class="text-[11px] text-slate-600">${escapeHtml(prof.address)}</p>
+                <p class="text-[11px] text-slate-500">Telp: ${escapeHtml(prof.phone)} &bull; Email: ${escapeHtml(prof.email)}</p>
+              </div>
+            </div>
+            <span class="px-3 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 text-[10px] font-bold shrink-0">${escapeHtml(prof.company_subtitle || 'Agency Monitoring')}</span>
+          </div>
+          <div class="relative z-10 mt-3.5 flex items-center justify-between gap-3">
+            <div class="flex items-center gap-3">
+              <div class="w-12 h-12 rounded-2xl bg-emerald-50 border border-emerald-200 text-[#0d6e53] flex items-center justify-center shrink-0"><i class="fa-solid fa-bullseye text-2xl"></i></div>
+              <div>
+                <h2 class="text-xl font-extrabold text-slate-900 tracking-tight leading-tight">Goal Setting ${escapeHtml(String(data.year))}</h2>
+                <p class="text-xs font-bold text-slate-500">Komitmen Target Tahunan &amp; Prorata Bulanan Per Agen</p>
+              </div>
+            </div>
+            <p class="text-[11px] text-slate-500 text-right">Dicetak: <strong class="text-slate-700">${tgl}</strong></p>
+          </div>
+        </div>
+
+        <!-- Identitas Agen -->
+        ${buildPerAgentProfileHtml(data.row, rightBadge)}
+
+        <!-- Ringkasan Program Pilihan -->
+        <div class="space-y-2.5">
+          <div class="px-4 py-2 rounded-xl bg-gradient-to-r from-[#0b5e47] to-[#108464] text-white text-xs font-extrabold flex items-center gap-2"><i class="fa-solid fa-award"></i> Program Target Pilihan ${escapeHtml(String(data.year))}</div>
+          <div class="grid grid-cols-3 gap-2.5">
+            <div class="rounded-2xl bg-emerald-50 border border-emerald-200/80 p-3.5">
+              <p class="text-[10px] font-bold uppercase tracking-wide text-emerald-700 flex items-center gap-1.5"><i class="fa-solid fa-plane"></i> Goal Trip / Kontes</p>
+              <p class="text-xs font-extrabold text-slate-900 mt-1 leading-snug">${escapeHtml(data.tripName)}</p>
+              <p class="text-sm font-extrabold text-emerald-900 tabular-nums mt-1.5">${data.tripAp > 0 ? formatRupiah(data.tripAp) : '-'}</p>
+            </div>
+            <div class="rounded-2xl bg-sky-50 border border-sky-200/80 p-3.5">
+              <p class="text-[10px] font-bold uppercase tracking-wide text-sky-700 flex items-center gap-1.5"><i class="fa-solid fa-flag"></i> Goal Promosi</p>
+              <p class="text-xs font-extrabold text-slate-900 mt-1 leading-snug">${escapeHtml(data.promoName)}</p>
+              <p class="text-sm font-extrabold text-sky-900 tabular-nums mt-1.5">${data.promoAp > 0 ? formatRupiah(data.promoAp) : '-'}</p>
+            </div>
+            <div class="rounded-2xl bg-amber-50 border border-amber-200/80 p-3.5">
+              <p class="text-[10px] font-bold uppercase tracking-wide text-amber-700 flex items-center gap-1.5"><i class="fa-solid fa-trophy"></i> Goal MDRT / COT / TOT</p>
+              <p class="text-xs font-extrabold text-slate-900 mt-1 leading-snug">${escapeHtml(data.mdrtName)}</p>
+              <p class="text-sm font-extrabold text-amber-900 tabular-nums mt-1.5">${data.mdrtAp > 0 ? formatRupiah(data.mdrtAp) : '-'}</p>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tabel Rincian Target Tahunan & Prorata Bulanan -->
+        <div class="space-y-2">
+          <div class="px-4 py-2 rounded-xl bg-gradient-to-r from-[#0b5e47] to-[#108464] text-white text-xs font-extrabold flex items-center gap-2"><i class="fa-solid fa-list"></i> Rincian Target Tahunan &amp; Prorata Bulanan</div>
+          <div class="overflow-x-auto border border-slate-200 rounded-2xl">
+            <table class="w-full text-xs border-collapse">
+              <thead>
+                <tr>
+                  <th class="bg-[#0b5e47] text-white px-4 py-2.5 text-left font-bold">Kategori Target</th>
+                  <th class="bg-sky-100 text-slate-900 px-4 py-2.5 text-right font-extrabold border-l border-slate-200">Target Tahunan</th>
+                  <th class="bg-slate-100 text-slate-800 px-3 py-2.5 text-center font-bold border-l border-slate-200">Prorata</th>
+                  <th class="bg-emerald-100 text-slate-900 px-4 py-2.5 text-right font-extrabold border-l border-slate-200">Target Bulanan</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-200">
+                <tr>
+                  <td class="px-4 py-2.5 font-bold text-slate-800"><i class="fa-solid fa-sack-dollar text-emerald-600 w-5"></i> Goal Income</td>
+                  <td class="px-4 py-2.5 text-right font-extrabold text-slate-900 tabular-nums border-l border-slate-200 bg-sky-50/30">${formatRupiah(data.incYr)}</td>
+                  <td class="px-3 py-2.5 text-center text-slate-600 border-l border-slate-200">&divide; 12 bln</td>
+                  <td class="px-4 py-2.5 text-right font-extrabold text-emerald-900 tabular-nums border-l border-slate-200 bg-emerald-50/30">${formatRupiah(incMo)}</td>
+                </tr>
+                <tr>
+                  <td class="px-4 py-2.5 font-bold text-slate-800"><i class="fa-solid fa-chart-simple text-emerald-600 w-5"></i> Produksi (APE)</td>
+                  <td class="px-4 py-2.5 text-right font-extrabold text-slate-900 tabular-nums border-l border-slate-200 bg-sky-50/30">${formatRupiah(data.prodYr)}</td>
+                  <td class="px-3 py-2.5 text-center text-slate-600 border-l border-slate-200">&divide; ${data.prodPm} bln</td>
+                  <td class="px-4 py-2.5 text-right font-extrabold text-emerald-900 tabular-nums border-l border-slate-200 bg-emerald-50/30">${formatRupiah(prodMo)}</td>
+                </tr>
+                <tr>
+                  <td class="px-4 py-2.5 font-bold text-slate-800"><i class="fa-solid fa-users text-emerald-600 w-5"></i> Goal Recruit</td>
+                  <td class="px-4 py-2.5 text-right font-extrabold text-slate-900 tabular-nums border-l border-slate-200 bg-sky-50/30">${formatDotNumber(data.recYr)} Agen</td>
+                  <td class="px-3 py-2.5 text-center text-slate-600 border-l border-slate-200">&divide; ${data.recPm} bln</td>
+                  <td class="px-4 py-2.5 text-right font-extrabold text-emerald-900 tabular-nums border-l border-slate-200 bg-emerald-50/30">${formatDotNumber(recMo)} Agen</td>
+                </tr>
+                <tr>
+                  <td class="px-4 py-2.5 font-bold text-slate-800"><i class="fa-solid fa-plane text-emerald-600 w-5"></i> Goal Trip <span class="font-normal text-slate-500">(${escapeHtml(data.tripName)})</span></td>
+                  <td class="px-4 py-2.5 text-right font-bold text-slate-800 tabular-nums border-l border-slate-200 bg-sky-50/30">${data.tripAp > 0 ? formatRupiah(data.tripAp) : '-'}</td>
+                  <td class="px-3 py-2.5 text-center text-slate-600 border-l border-slate-200">&divide; ${data.tripPm} bln</td>
+                  <td class="px-4 py-2.5 text-right font-bold text-emerald-900 tabular-nums border-l border-slate-200 bg-emerald-50/30">${data.tripAp > 0 ? formatRupiah(tripMo) : '-'}</td>
+                </tr>
+                <tr>
+                  <td class="px-4 py-2.5 font-bold text-slate-800"><i class="fa-solid fa-award text-emerald-600 w-5"></i> Goal Promosi <span class="font-normal text-slate-500">(${escapeHtml(data.promoName)})</span></td>
+                  <td class="px-4 py-2.5 text-right font-bold text-slate-800 tabular-nums border-l border-slate-200 bg-sky-50/30">${data.promoAp > 0 ? formatRupiah(data.promoAp) : '-'}</td>
+                  <td class="px-3 py-2.5 text-center text-slate-600 border-l border-slate-200">&divide; ${data.promoPm} bln</td>
+                  <td class="px-4 py-2.5 text-right font-bold text-emerald-900 tabular-nums border-l border-slate-200 bg-emerald-50/30">${data.promoAp > 0 ? formatRupiah(promoMo) : '-'}</td>
+                </tr>
+                <tr>
+                  <td class="px-4 py-2.5 font-bold text-slate-800"><i class="fa-solid fa-trophy text-emerald-600 w-5"></i> Goal MDRT <span class="font-normal text-slate-500">(${escapeHtml(data.mdrtName)})</span></td>
+                  <td class="px-4 py-2.5 text-right font-bold text-slate-800 tabular-nums border-l border-slate-200 bg-sky-50/30">${data.mdrtAp > 0 ? formatRupiah(data.mdrtAp) : '-'}</td>
+                  <td class="px-3 py-2.5 text-center text-slate-600 border-l border-slate-200">&divide; ${data.mdrtPm} bln</td>
+                  <td class="px-4 py-2.5 text-right font-bold text-emerald-900 tabular-nums border-l border-slate-200 bg-emerald-50/30">${data.mdrtAp > 0 ? formatRupiah(mdrtMo) : '-'}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Catatan & Tanda Tangan Komitmen (Agen & Pimpinan) -->
+        <div class="p-3 rounded-xl bg-emerald-50/80 border border-emerald-100 text-[11px] text-emerald-900 leading-relaxed">
+          <i class="fa-solid fa-circle-info text-emerald-600 mr-1.5"></i>
+          <strong>Komitmen:</strong> Dokumen Goal Setting ini merupakan panduan target tahunan dan evaluasi prorata bulanan Tahun <strong>${escapeHtml(String(data.year))}</strong>. Target program Trip, Promosi, dan MDRT mengacu pada Master Reward &amp; Target yang aktif.
+        </div>
+
+        <div class="report-print-sign grid grid-cols-2 gap-6 pt-4 items-end">
+          <div class="text-center text-xs w-56">
+            <p class="text-slate-700 font-medium">Yang Berkomitmen,</p>
+            <div class="h-16 flex items-center justify-center my-1"><span class="text-slate-300 italic text-[10px]">&nbsp;</span></div>
+            <p class="font-extrabold text-slate-900 border-t border-slate-500 pt-1">${escapeHtml(data.row.nama_agen)}</p>
+            <p class="text-[11px] italic text-slate-600">${escapeHtml(data.row.posisi)} &bull; ${escapeHtml(data.row.kode_agen)}</p>
+          </div>
+          ${buildPerAgentSignatureHtml(prof)}
+        </div>
+      </div>`;
+    }
+
+    /** Cetak lembar Goal Setting aktif langsung dari nilai yang sedang tampil pada form. */
+    function printGoalSetting() {
+      try {
+        const agentId = document.getElementById('gs-agent')?.value;
+        const ag = DB.agents.find(a => a.id === agentId);
+        if (!ag) {
+          showToast('Pilih agen terlebih dahulu sebelum mencetak Goal Setting.', 'error');
+          return;
+        }
+        const year = Number(document.getElementById('gs-year')?.value || AppState.filters.year || CURRENT_YEAR);
+        const scopeEl = document.getElementById('gs-scope');
+        const scopeLabel = scopeEl?.options?.[scopeEl.selectedIndex]?.textContent?.trim() || 'Individu (Agen)';
+        const existing = DataService.getGoalForAgent(agentId, year);
+
+        const tripEl = document.querySelector('input[name="gs-trip"]:checked');
+        const promoEl = document.querySelector('input[name="gs-promo"]:checked');
+        const mdrtEl = document.querySelector('input[name="gs-mdrt"]:checked');
+
+        const incYr = parseDotNumber(document.getElementById('gs-income-yr')?.value);
+        const prodYr = parseDotNumber(document.getElementById('gs-prod-yr')?.value);
+        const prodPm = Math.max(1, Number(document.getElementById('gs-prod-pm')?.value || existing.prod_prorata_months || 11));
+        const recYr = parseDotNumber(document.getElementById('gs-rec-yr')?.value);
+        const recPm = Math.max(1, Number(document.getElementById('gs-rec-pm')?.value || existing.recruit_prorata_months || 11));
+
+        printStageHtml(buildGoalSettingPrintHtml({
+          row: {
+            nama_agen: ag.nama_agen,
+            kode_agen: ag.kode_agen,
+            posisi: normPos(ag.posisi),
+            bp: ag.bp_name,
+            sbp: ag.sbp_name
+          },
+          year,
+          scopeLabel,
+          tripName: tripEl?.dataset.name || 'Belum Dipilih',
+          tripAp: tripEl ? Number(tripEl.dataset.ap || 0) : 0,
+          tripPm: Math.max(1, Number(tripEl?.dataset.pm || 11)),
+          promoName: promoEl?.dataset.name || 'Belum Dipilih',
+          promoAp: promoEl ? Number(promoEl.dataset.ap || 0) : 0,
+          promoPm: Math.max(1, Number(promoEl?.dataset.pm || existing.promo_prorata_months || 11)),
+          mdrtName: mdrtEl?.dataset.name || 'Belum Dipilih',
+          mdrtAp: mdrtEl ? Number(mdrtEl.dataset.ap || 0) : 0,
+          mdrtPm: Math.max(1, Number(mdrtEl?.dataset.pm || existing.reward_prorata_months || 12)),
+          incYr,
+          prodYr,
+          prodPm,
+          recYr,
+          recPm
+        }));
+      } catch (err) {
+        showToast(err.message || 'Gagal menyiapkan dokumen cetak Goal Setting.', 'error');
+      }
+    }
+
     function onGoalScopeChange(val) {
       AppState.filters.scope = val;
       const sel = document.getElementById('filter-scope');
@@ -5394,7 +5803,7 @@
       handleLogout, openMobileMenuSheet, setReportTab, previewActiveReport,
       printActiveReport, downloadActiveReport, setSalesRecruitTab,
       handleGoalSubmit, onGoalAgentChange, onGoalScopeChange, onGoalYearChange,
-      updateGoalFormPreview, resetGoalForm, handleNominalInput, adjustCounter, recalcPoints,
+      updateGoalFormPreview, resetGoalForm, printGoalSetting, handleNominalInput, adjustCounter, recalcPoints,
       handleSalesFormSubmit, editSalesRecord, cancelSalesEdit, deleteSalesRecord,
       setSalesHistoryFilter, handleRecruitFormSubmit, editRecruitRecord,
       cancelRecruitEdit, deleteRecruitRecord, setRecruitHistoryFilter,
